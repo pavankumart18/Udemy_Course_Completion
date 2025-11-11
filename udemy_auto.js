@@ -8,12 +8,11 @@ const readline = require('readline');
 
 const UDEMY_BASE = 'https://www.udemy.com';
 const EMAIL = "pavankumart7052@gmail.com";
-const PASSWORD = "PavanDevil123";
 const PLAYBACK_RATE = parseFloat(process.env.UD_PLAYBACK_RATE || '1.75');
 const COURSE_URL = "https://www.udemy.com/course/complete-guitar-system-beginner-to-advanced/learn/lecture/239625?start=0#overview";
 
-if (!EMAIL || !PASSWORD) {
-  console.error('Set UD_EMAIL and UD_PASS environment variables before running.');
+if (!EMAIL) {
+  console.error('Set UD_EMAIL environment variable before running.');
   process.exit(1);
 }
 if (!COURSE_URL) {
@@ -24,6 +23,11 @@ if (!COURSE_URL) {
 function waitForEnter(promptMsg = 'Press Enter to continue...') {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise(resolve => rl.question(promptMsg, () => { rl.close(); resolve(); }));
+}
+
+async function promptForOtp(promptMsg = 'Enter the Udemy login code sent to your email (digits only), then press Enter: ') {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise(resolve => rl.question(promptMsg, (code) => { rl.close(); resolve(code.trim()); }));
 }
 
 (async () => {
@@ -44,24 +48,126 @@ function waitForEnter(promptMsg = 'Press Enter to continue...') {
     // Fallback: go to login page directly
     await page.goto('https://www.udemy.com/join/login-popup/', { waitUntil: 'domcontentloaded' });
 
-    // Wait for email/password inputs
-    await page.waitForSelector('input[name="email"], input#id_login_email', { timeout: 15000 });
+    // Wait for email field
+    await page.waitForSelector('input[name="email"], input#id_login_email', { timeout: 20000 });
 
-    // Fill email and password
+    // Fill email and proceed (Udemy commonly uses email + OTP flow)
     try {
       await page.fill('input[name="email"], input#id_login_email', EMAIL, { timeout: 10000 });
-      await page.fill('input[name="password"], input#id_password', PASSWORD, { timeout: 10000 });
 
-      // Click submit - selector may vary
-      const submit = await page.$('input[type="submit"], button[type="submit"], button[data-purpose="login-button"]');
-      if (submit) {
-        await Promise.all([
-          page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(()=>{}),
-          submit.click().catch(()=>{})
+      // Click continue/submit for email-only step
+      const continueLocators = [
+        page.getByRole('button', { name: /Continue/i }),
+        page.locator('button[type="submit"]'),
+        page.locator('button[data-purpose*="login"], button[data-purpose*="continue"]'),
+        page.getByText('Continue with email', { exact: false })
+      ];
+      let clickedContinue = false;
+      for (const locator of continueLocators) {
+        try {
+          const target = locator.first();
+          if (await target.isVisible()) {
+            await target.click().catch(()=>{});
+            await Promise.race([
+              page.waitForSelector('input[name="otp"], input[autocomplete="one-time-code"], input[type="tel"]', { timeout: 30000 }).catch(()=>{}),
+              page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(()=>{}),
+              page.waitForLoadState('networkidle', { timeout: 30000 }).catch(()=>{})
+            ]);
+            clickedContinue = true;
+            break;
+          }
+        } catch (_) { /* ignore */ }
+      }
+
+      if (!clickedContinue) {
+        // Fallback: press Enter in the email field to submit
+        try {
+          const emailField = await page.$('input[name="email"], input#id_login_email');
+          if (emailField) {
+            await emailField.press('Enter');
+            await Promise.race([
+              page.waitForSelector('input[name="otp"], input[autocomplete="one-time-code"], input[type="tel"]', { timeout: 30000 }).catch(()=>{}),
+              page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(()=>{}),
+              page.waitForLoadState('networkidle', { timeout: 30000 }).catch(()=>{})
+            ]);
+            clickedContinue = true;
+          }
+        } catch (e) { /* ignore */ }
+      }
+
+      if (!clickedContinue) {
+        console.warn('Continue was not triggered automatically; please click Continue in the browser.');
+        await waitForEnter('After clicking Continue on Udemy login, press Enter here...');
+      }
+
+      // Detect whether we landed on OTP step
+      let onOtp = false;
+      try {
+        await Promise.race([
+          page.waitForSelector('input[name="otp"], input[autocomplete="one-time-code"], input[type="tel"]', { timeout: 30000 }),
+          page.waitForSelector('text=Enter the code, text=Check your email, text=Verification code', { timeout: 30000 })
         ]);
+        onOtp = true;
+      } catch (_) {
+        onOtp = false;
+      }
+
+      if (onOtp) {
+        console.log('Email + OTP flow detected. Please enter the code sent to your email.');
+        const code = await promptForOtp();
+        if (!code) {
+          console.warn('No code entered. You can enter the code manually in the browser.');
+          await waitForEnter('After completing OTP in the browser, press Enter to continue...');
+        } else {
+          // Try single OTP input first
+          const singleOtp = await page.$('input[name="otp"], input[autocomplete="one-time-code"], input[data-purpose*="otp"]');
+          if (singleOtp) {
+            await singleOtp.fill(code);
+          } else {
+            // Multi-input OTP (e.g., 6 separate boxes)
+            const otpInputs = await page.$$('input[type="tel"], input[aria-label*="digit"], input[name^="otp"]');
+            if (otpInputs && otpInputs.length > 0) {
+              const digits = code.replace(/\D/g, '').split('');
+              for (let i = 0; i < otpInputs.length && i < digits.length; i++) {
+                await otpInputs[i].fill(digits[i]);
+              }
+            } else {
+              console.warn('Could not find OTP inputs automatically. Please enter the code in the browser.');
+              await waitForEnter('After completing OTP in the browser, press Enter to continue...');
+            }
+          }
+
+          // Submit OTP
+          const submitLocators = [
+            page.getByRole('button', { name: /Verify|Continue/i }),
+            page.locator('button[type="submit"]'),
+            page.locator('button[data-purpose*="verify"], button[data-purpose*="continue"], button[data-purpose*="login"]'),
+            page.getByText('Verify', { exact: false }),
+            page.getByText('Continue', { exact: false })
+          ];
+          for (const locator of submitLocators) {
+            try {
+              const target = locator.first();
+              if (await target.isVisible()) {
+                await target.click().catch(()=>{});
+                await Promise.race([
+                  page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(()=>{}),
+                  page.waitForLoadState('networkidle', { timeout: 30000 }).catch(()=>{})
+                ]);
+                break;
+              }
+            } catch (_) { /* ignore */ }
+          }
+
+          // After submitting OTP, wait until logged in (avatar/user menu appears) or redirect to course
+          await Promise.race([
+            page.waitForSelector('[data-purpose*="user-menu"], [data-purpose*="profile-dropdown"], img[alt*="avatar"], button[aria-label*="Account"]', { timeout: 30000 }).catch(()=>{}),
+            page.waitForURL(/udemy\.com\/(course|home|join)/, { timeout: 30000 }).catch(()=>{})
+          ]);
+        }
       } else {
-        console.warn('Login submit button not found automatically; please submit manually in the browser.');
-        await waitForEnter('After logging in manually, press Enter here to continue...');
+        console.warn('OTP inputs not detected. Please complete login in the browser (check email for code).');
+        await waitForEnter('After completing OTP in the browser, press Enter to continue...');
       }
     } catch (e) {
       console.warn('Login step had an issue:', e.message);
@@ -283,4 +389,3 @@ function waitForEnter(promptMsg = 'Press Enter to continue...') {
   }
 
 })();
-
